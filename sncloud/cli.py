@@ -2,7 +2,7 @@ import click
 import json
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from sncloud.api import SNClient
 from sncloud.exceptions import AuthenticationError, ApiError
@@ -89,18 +89,43 @@ def login():
     """Login to Supernote Cloud and save access token."""
     email = click.prompt("Email")
     password = click.prompt("Password", hide_input=True)
-    
+
     client = SNClient()
     try:
         token = client.login(email, password)
-        config = {
-            "access_token": token
-        }
-        save_config(config)
+        save_config({"access_token": token})
         click.echo("Login successful")
+        return
     except AuthenticationError as e:
-        click.echo(f"Login failed: {str(e)}")
-        exit(1)
+        msg = str(e)
+        if not msg.startswith("__E1760__:"):
+            click.echo(f"Login failed: {msg}")
+            exit(1)
+        timestamp = msg.split(":", 1)[1]
+
+    # Identity verification loop — server has a ~120s OTP window.
+    # If sms/login returns E1760, the code expired; loop with new timestamp.
+    for attempt in range(3):
+        click.echo("Verification required. Sending code to your email...")
+        try:
+            valid_code_key = client.send_verification_code(email, timestamp)
+            otp = click.prompt("Enter the 6-digit verification code (enter within 2 minutes)")
+            token = client.verify_otp(email, otp, valid_code_key, timestamp)
+        except AuthenticationError as ve:
+            ve_msg = str(ve)
+            if ve_msg.startswith("__E1760__:"):
+                timestamp = ve_msg.split(":", 1)[1]
+                click.echo("Code expired. Requesting a new one...")
+                continue
+            click.echo(f"Verification failed: {ve_msg}")
+            exit(1)
+
+        save_config({"access_token": token})
+        click.echo("Login successful")
+        return
+
+    click.echo("Too many failed verification attempts")
+    exit(1)
 
 
 @cli.command()
@@ -185,6 +210,75 @@ def put(file_path: str, parent: Optional[str] = None):
     try:
         result = client.put(Path(file_path), parent)
         click.echo(f"Uploaded file: {result}")
+    except Exception as e:
+        click.echo(f"Error: {str(e)}")
+        exit(1)
+
+
+@cli.command()
+@click.argument("file_path")
+@click.argument("new_name")
+def rename(file_path: str, new_name: str):
+    """Rename a file or folder on Supernote Cloud."""
+    client = get_client()
+    client = ensure_authenticated(client)
+
+    try:
+        result = client.rename(file_path, new_name)
+        click.echo(f"Renamed to: {result}")
+    except Exception as e:
+        click.echo(f"Error: {str(e)}")
+        exit(1)
+
+
+@cli.command()
+@click.argument("file_path", nargs=-1, required=True)
+@click.option("--destination", "-d", required=True, help="Destination directory")
+def mv(file_path, destination: str):
+    """Move one or more files/folders to a destination directory."""
+    client = get_client()
+    client = ensure_authenticated(client)
+
+    try:
+        items = list(file_path)
+        result = client.move(items if len(items) > 1 else items[0], destination)
+        click.echo(f"Moved: {result}")
+    except Exception as e:
+        click.echo(f"Error: {str(e)}")
+        exit(1)
+
+
+@cli.command()
+@click.argument("file_path", nargs=-1, required=True)
+@click.option("--destination", "-d", required=True, help="Destination directory")
+def cp(file_path, destination: str):
+    """Copy one or more files/folders to a destination directory."""
+    client = get_client()
+    client = ensure_authenticated(client)
+
+    try:
+        items = list(file_path)
+        result = client.copy(items if len(items) > 1 else items[0], destination)
+        click.echo(f"Copied: {result}")
+    except Exception as e:
+        click.echo(f"Error: {str(e)}")
+        exit(1)
+
+
+@cli.command()
+@click.argument("directory", required=False)
+def walk(directory: Optional[str] = None):
+    """Recursively list all files and folders."""
+    client = get_client()
+    client = ensure_authenticated(client)
+
+    try:
+        for dirpath, dirs, files in client.walk(directory):
+            click.echo(f"\n{dirpath}")
+            for d in dirs:
+                click.echo(f"  📁 {d.file_name}")
+            for f in files:
+                click.echo(f"  📄 {f.file_name}")
     except Exception as e:
         click.echo(f"Error: {str(e)}")
         exit(1)
